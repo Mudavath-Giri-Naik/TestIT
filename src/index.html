@@ -173,7 +173,9 @@
       overflow-y: auto; flex: 1;
       scrollbar-width: none;
     }
-    #setup-panel::-webkit-scrollbar { width: 0; height: 0; }
+    #setup-panel { scrollbar-width: thin !important; scrollbar-color: var(--overlay-18) transparent !important; }
+    #setup-panel::-webkit-scrollbar { width: 5px; height: 0; }
+    #setup-panel::-webkit-scrollbar-thumb { background: var(--overlay-18); border-radius: 4px; }
     .row { display: flex; flex-direction: column; gap: 5px; }
     .lbl {
       font-size: 10px; color: var(--text-dim);
@@ -948,19 +950,19 @@
   <div id="titlebar">
     <div class="title-controls">
       <input type="range" id="opacity-slider" min="0" max="95" value="82" title="Opacity" />
-      <button class="ctrl-btn" id="new-chat-btn" title="New Chat" style="display:none">
+      <button class="ctrl-btn" id="new-chat-btn" title="New Chat">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 20h9"></path>
           <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"></path>
         </svg>
       </button>
-      <button class="ctrl-btn" id="history-btn" title="History" style="display:none">
+      <button class="ctrl-btn" id="history-btn" title="History">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="10"></circle>
           <polyline points="12 6 12 12 16 14"></polyline>
         </svg>
       </button>
-      <button class="ctrl-btn" id="memory-btn" title="My Memory" style="display:none">
+      <button class="ctrl-btn" id="memory-btn" title="My Memory">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 2a4 4 0 0 0-4 4 3.5 3.5 0 0 0-2 6.3A3.5 3.5 0 0 0 8 19a3 3 0 0 0 4 1 3 3 0 0 0 4-1 3.5 3.5 0 0 0 2-6.7A3.5 3.5 0 0 0 16 6a4 4 0 0 0-4-4z"></path>
           <path d="M12 2v18"></path>
@@ -1091,6 +1093,21 @@
       </div>
       <div class="hotkey-list" id="apikey-list"></div>
       <div class="hotkey-msg" id="apikey-msg"></div>
+    </div>
+
+    <!-- My Keys: verified, locally stored keys (Gemini / Anthropic / OpenAI) -->
+    <div class="hotkey-panel">
+      <div class="hotkey-head">
+        <div>
+          <div class="lbl">My Keys</div>
+          <div class="key-help">Add a key — it is tested first, then saved on this device only.</div>
+        </div>
+        <div class="hotkey-actions">
+          <button type="button" class="mini-btn primary" id="mykeys-add-btn">+ Add key</button>
+        </div>
+      </div>
+      <div class="hotkey-list" id="mykeys-list"></div>
+      <div class="hotkey-msg" id="mykeys-msg"></div>
     </div>
 
     <!-- System prompt -->
@@ -1440,7 +1457,15 @@ async function applyProvider(p) {
   if (saved) modelSelect.value = saved;
   syncModelLabel();
 
-  const savedKey = localStorage.getItem(`ghost_key_${p}`) || '';
+  let savedKey = localStorage.getItem(`ghost_key_${p}`) || '';
+  if (p === 'anthropic') {
+    if (!savedKey) {
+      try { savedKey = (await window.ghostAI.anthropicEnvKey()) || ''; } catch (_) {}
+      if (savedKey) localStorage.setItem(`ghost_key_${p}`, savedKey);
+    }
+    if (provider === p && savedKey) loadAnthropicModels(savedKey);
+  }
+  if (provider !== p) return;
   apiInput.value = savedKey;
   loadApiKeys(savedKey);
 
@@ -1448,6 +1473,28 @@ async function applyProvider(p) {
   resetValidation();
   localStorage.setItem('ghost_provider', p);
 }
+
+// Replace the Anthropic model list with the models this key can actually use.
+async function loadAnthropicModels(key) {
+  try {
+    const res = await window.ghostAI.anthropicModels(key);
+    if (!res || !res.success || !res.data.length || provider !== 'anthropic') return;
+    CFG.anthropic.models = res.data.map(m => ({ v: m.id, l: m.name }));
+    const keep = localStorage.getItem('ghost_model_anthropic') || modelSelect.value;
+    modelSelect.innerHTML = '';
+    CFG.anthropic.models.forEach(m => {
+      const o = document.createElement('option');
+      o.value = m.v; o.textContent = m.l;
+      modelSelect.appendChild(o);
+    });
+    if (CFG.anthropic.models.some(m => m.v === keep)) modelSelect.value = keep;
+    syncModelLabel();
+    saveActiveSettings();
+  } catch (_) { /* keep static list */ }
+}
+apiInput.addEventListener('change', () => {
+  if (provider === 'anthropic' && apiInput.value.trim()) loadAnthropicModels(apiInput.value.trim());
+});
 
 providerSelect.value = provider;
 applyProvider(provider);
@@ -2043,6 +2090,89 @@ function createApiKeyDraftRow() {
   return el;
 }
 
+
+// ═══════════════════════════════════════════════
+//  MY KEYS — verify (auth + models + test call) then save locally
+// ═══════════════════════════════════════════════
+(function () {
+  const MK_LABELS = { gemini: 'Google Gemini', anthropic: 'Anthropic Claude', openai: 'OpenAI' };
+  const listEl = $('mykeys-list'), msgEl = $('mykeys-msg'), addBtn = $('mykeys-add-btn');
+  let draftOpen = false, busy = false;
+
+  function say(text, state = '') { msgEl.className = `hotkey-msg ${state}`.trim(); msgEl.textContent = text; }
+  window.ghostAI.myKeys.onProgress((t) => { if (busy) say(t); });
+
+  function renderRow(r) {
+    const el = document.createElement('div');
+    el.className = 'hotkey-item';
+    el.appendChild(document.createElement('div'));
+    const main = document.createElement('div'); main.className = 'hotkey-main';
+    const title = document.createElement('div');
+    title.textContent = `${r.label} · ${MK_LABELS[r.provider] || r.provider} · ${r.masked}`;
+    const sub = document.createElement('div'); sub.className = 'key-help';
+    sub.textContent = `${r.models.length} working model${r.models.length === 1 ? '' : 's'}: ${r.models.join(', ')}`;
+    const actions = document.createElement('div'); actions.className = 'hotkey-actions';
+    const del = document.createElement('button');
+    del.type = 'button'; del.className = 'mini-btn danger'; del.textContent = 'Remove';
+    del.addEventListener('click', async () => { await window.ghostAI.myKeys.remove(r.id); say('Key removed.', 'ok'); load(); });
+    actions.appendChild(del);
+    main.append(title, sub, actions);
+    el.appendChild(main);
+    return el;
+  }
+
+  function renderDraft() {
+    const el = document.createElement('div');
+    el.className = 'hotkey-item';
+    el.appendChild(document.createElement('div'));
+    const main = document.createElement('div'); main.className = 'hotkey-main';
+    const sel = document.createElement('select'); sel.className = 'gi';
+    Object.entries(MK_LABELS).forEach(([v, l]) => { const o = document.createElement('option'); o.value = v; o.textContent = l; sel.appendChild(o); });
+    const label = document.createElement('input'); label.className = 'gi'; label.placeholder = 'Label (e.g. Personal, Work)';
+    const key = document.createElement('input'); key.className = 'gi'; key.type = 'password'; key.placeholder = 'Paste API key';
+    key.spellcheck = false; key.autocomplete = 'off';
+    const actions = document.createElement('div'); actions.className = 'hotkey-actions';
+    const save = document.createElement('button'); save.type = 'button'; save.className = 'mini-btn primary'; save.textContent = 'Test & Save';
+    const cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'mini-btn danger'; cancel.textContent = 'Cancel';
+    actions.append(save, cancel);
+    main.append(sel, label, key, actions);
+    el.appendChild(main);
+
+    save.addEventListener('click', async () => {
+      if (busy) return;
+      if (!key.value.trim()) { say('Paste a key first.', 'error'); return; }
+      busy = true; save.disabled = true; save.textContent = 'Testing…'; say('Starting checks…');
+      try {
+        const res = await window.ghostAI.myKeys.verifyAndSave({ provider: sel.value, label: label.value, key: key.value });
+        if (res && res.success) {
+          draftOpen = false;
+          busy = false;
+          say(`Key verified and saved — ${res.models.length} working model${res.models.length === 1 ? '' : 's'}.`, 'ok');
+          await load();
+          return;
+        }
+        say((res && res.error) || 'Key check failed — not saved.', 'error');
+      } catch (e) {
+        say(`Check failed: ${e.message}`, 'error');
+      }
+      busy = false; save.disabled = false; save.textContent = 'Test & Save';
+    });
+    cancel.addEventListener('click', () => { if (busy) return; draftOpen = false; render(); });
+    return el;
+  }
+
+  let rows = [];
+  function render() {
+    listEl.innerHTML = '';
+    rows.forEach(r => listEl.appendChild(renderRow(r)));
+    if (draftOpen) listEl.appendChild(renderDraft());
+  }
+  async function load() { rows = await window.ghostAI.myKeys.list(); render(); }
+
+  addBtn.addEventListener('click', () => { draftOpen = true; render(); });
+  load();
+})();
+
 addApikeyBtn.addEventListener('click', () => {
   apikeyDraftOpen = true;
   renderApiKeys();
@@ -2309,9 +2439,11 @@ function openSettings() {
     historyPanel.style.display = 'none';
     memoryPanel.style.display = 'none';
     shortcutsPanel.style.display = 'none';
-    newChatBtn.style.display = 'none';
-    historyBtn.style.display = 'none';
-    memoryBtn.style.display = 'none';
+    // Keep the chat toolbar buttons reachable from Settings when a chat exists.
+    const keepBar = 'flex';
+    newChatBtn.style.display = keepBar;
+    historyBtn.style.display = keepBar;
+    memoryBtn.style.display = keepBar;
     setupPanel.style.display = 'flex';
     resetBtn();
   } else if (currentSessionId) {
@@ -2418,15 +2550,34 @@ window.ghostAI.hotkeys.onEvent(hotkey => {
 });
 
 // ── HISTORY ──
-newChatBtn.addEventListener('click', () => enterChat(null));
+function leaveSettingsForChat() {
+  if (setupPanel.style.display === 'none') return;
+  setupPanel.style.display = 'none';
+  if (currentSessionId) chatView.style.display = 'flex';
+}
+// When History/Memory is closed and there is no chat to fall back to, return to Settings.
+function restoreSettingsIfEmpty() {
+  if (!currentSessionId && historyPanel.style.display !== 'flex' && memoryPanel.style.display !== 'flex'
+      && chatView.style.display !== 'flex') {
+    setupPanel.style.display = 'flex';
+  }
+}
+
+newChatBtn.addEventListener('click', () => {
+  // No chat yet: use the normal "Start Chatting" path so the key/model are validated first.
+  if (!currentSessionId && setupPanel.style.display !== 'none') { $('start-btn').click(); return; }
+  enterChat(null);
+});
 
 historyBtn.addEventListener('click', async () => {
   if (historyPanel.style.display === 'flex') {
     historyPanel.style.display = 'none';
+    restoreSettingsIfEmpty();
     return;
   }
   memoryPanel.style.display = 'none';
   shortcutsPanel.style.display = 'none';
+  leaveSettingsForChat();
   historyPanel.style.display = 'flex';
   historyList.innerHTML = '<div style="color:var(--text-dim);font-size:11px;text-align:center;">Loading...</div>';
   
@@ -2469,10 +2620,12 @@ historyBtn.addEventListener('click', async () => {
 memoryBtn.addEventListener('click', async () => {
   if (memoryPanel.style.display === 'flex') {
     memoryPanel.style.display = 'none';
+    restoreSettingsIfEmpty();
     return;
   }
   historyPanel.style.display = 'none';
   shortcutsPanel.style.display = 'none';
+  leaveSettingsForChat();
   memorySaveMsg.textContent = '';
   try {
     const memRes = await window.ghostAI.db.getMemory();

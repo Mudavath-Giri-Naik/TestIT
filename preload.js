@@ -5,6 +5,14 @@ contextBridge.exposeInMainWorld('ghostAI', {
   captureScreenshot: () => ipcRenderer.invoke('capture-screenshot'),
   transcribe: (opts) => ipcRenderer.invoke('transcribe-audio', opts),
   validateKey: (opts) => ipcRenderer.invoke('validate-key', opts),
+  myKeys: {
+    list: () => ipcRenderer.invoke('keys:list'),
+    verifyAndSave: (opts) => ipcRenderer.invoke('keys:verify-and-save', opts),
+    remove: (id) => ipcRenderer.invoke('keys:remove', id),
+    onProgress: (cb) => ipcRenderer.on('keys:progress', (_e, text) => cb(text)),
+  },
+  anthropicEnvKey: () => ipcRenderer.invoke('anthropic:env-key'),
+  anthropicModels: (apiKey) => ipcRenderer.invoke('anthropic:list-models', apiKey),
   interviewCoach: {
     generate: (opts) => ipcRenderer.invoke('interview-coach:generate', opts),
     abort: () => ipcRenderer.send('interview-coach:abort'),

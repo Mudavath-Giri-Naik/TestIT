@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, globalShortcut, screen, Menu, Tray, nativeImage, desktopCapturer, session, net } = require('electron');
+const { app, safeStorage, BrowserWindow, ipcMain, globalShortcut, screen, Menu, Tray, nativeImage, desktopCapturer, session, net } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const db = require('./src/main/database');
@@ -8,6 +8,7 @@ const { HOTKEY_ACTIONS, HotkeyManager, isLetterChord } = require('./src/main/hot
 const { createLetterChordBackend } = require('./src/main/hotkeys/windowsLetterChords');
 const windowFocus = require('./src/main/windowFocus');
 const interviewCoach = require('./src/main/interviewCoach');
+const keyVault = require('./src/main/keyVault');
 
 const APP_NAME = 'Ghost AI';
 const APP_ID = 'com.ghost.ai';
@@ -700,6 +701,57 @@ ipcMain.handle('hotkeys:validate', (event, accelerator, excludeId) => {
 // as plain keystrokes instead of firing their actions.
 ipcMain.on('hotkeys:set-capturing', (event, capturing) => {
   if (letterChords) letterChords.setPaused(capturing);
+});
+
+// ── MY KEYS: user-added keys (Gemini / Anthropic / OpenAI), verified then saved locally ──
+let keyStore;
+function getKeyStore() {
+  if (!keyStore) keyStore = keyVault.createStore(path.join(app.getPath('userData'), 'verified-keys.json'), safeStorage);
+  return keyStore;
+}
+ipcMain.handle('keys:list', () => getKeyStore().list());
+ipcMain.handle('keys:verify-and-save', async (event, { provider, label, key }) => {
+  const cleanKey = String(key || '').trim();
+  const result = await keyVault.verifyKey({
+    provider, key: cleanKey, fetchFn: net.fetch.bind(net),
+    onProgress: (text) => { try { event.sender.send('keys:progress', text); } catch (_) {} },
+  });
+  if (!result.success) return result;
+  const row = getKeyStore().add({ provider, label: String(label || '').trim(), key: cleanKey, models: result.models });
+  return { ...result, row };
+});
+ipcMain.handle('keys:remove', (event, id) => { getKeyStore().remove(id); return { success: true }; });
+
+// ── ANTHROPIC: key from .env + models available to the key ──
+function readEnvAnthropicKey() {
+  const dirs = [process.cwd(), app.getAppPath(), __dirname, path.dirname(process.execPath)];
+  for (const d of dirs) {
+    try {
+      const text = fs.readFileSync(path.join(d, '.env'), 'utf8');
+      const m = text.match(/^\s*(?:export\s+)?ANTHROPIC_API_KEY\s*=\s*(.*)$/m);
+      if (m) {
+        const v = m[1].trim().replace(/^["']|["']$/g, '');
+        if (v) return v;
+      }
+    } catch (_) { /* try next */ }
+  }
+  return process.env.ANTHROPIC_API_KEY || '';
+}
+ipcMain.handle('anthropic:env-key', () => readEnvAnthropicKey());
+ipcMain.handle('anthropic:list-models', async (event, apiKey) => {
+  try {
+    const key = apiKey || readEnvAnthropicKey();
+    if (!key) return { success: false, error: 'No Anthropic API key.' };
+    const res = await net.fetch('https://api.anthropic.com/v1/models?limit=1000', {
+      headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+    });
+    if (!res.ok) return { success: false, error: `Anthropic models request failed (${res.status}).` };
+    const json = await res.json();
+    const data = (json.data || []).map(m => ({ id: m.id, name: m.display_name || m.id }));
+    return { success: true, data };
+  } catch (e) {
+    return { success: false, error: e.message };
+  }
 });
 
 ipcMain.handle('validate-key', async (event, { provider, apiKey, model }) => {
